@@ -1,0 +1,307 @@
+/* What a user may do: `mysqlGrants` holds a user's privileges to exactly
+   the declared ones, on every database, table and routine.
+
+   A scope is written here as SQL names it, `` `app`.* ``, both in what the
+   probe prints and in what is wanted, so the two are compared as text.
+   */
+
+/* What the grants' probe prints, each line known by its shape:
+
+   - `<scope> TAB <privilege> TAB <YES or NO>` for every privilege the user
+     holds and whether it may grant it on, from the tables in which both
+     servers describe them the same way;
+   - `partial_revokes TAB ON` from a MySQL that has it on;
+   - SHOW GRANTS, for the scopes on which the user has every privilege,
+     which only it says, with the password hash MariaDB puts in it left
+     out; nothing for a user that does not exist;
+   - MySQL's SHOW PRIVILEGES, `<name> TAB <context> TAB <comment>`, every
+     privilege there is, as its SHOW GRANTS lists those on `*.*` one by one
+     even when they are all of them.
+   */
+private grantsProbe(name: string, host: string) -> string = """
+  SET @g = ${literal("'$name'@'${host.toLower()}'")};
+  SELECT CONCAT_WS('\\t', '*.*', privilege_type, is_grantable)
+    FROM information_schema.user_privileges
+    WHERE CAST(grantee AS BINARY) = CAST(@g AS BINARY);
+  SELECT CONCAT_WS('\\t',
+      CONCAT('`', REPLACE(table_schema, '`', '``'), '`.*'),
+      privilege_type, is_grantable)
+    FROM information_schema.schema_privileges
+    WHERE CAST(grantee AS BINARY) = CAST(@g AS BINARY);
+  SELECT CONCAT_WS('\\t',
+      CONCAT('`', REPLACE(table_schema, '`', '``'), '`.`',
+        REPLACE(table_name, '`', '``'), '`'),
+      privilege_type, is_grantable)
+    FROM information_schema.table_privileges
+    WHERE CAST(grantee AS BINARY) = CAST(@g AS BINARY);
+  SELECT CONCAT_WS('\\t',
+      CONCAT('`', REPLACE(table_schema, '`', '``'), '`.`',
+        REPLACE(table_name, '`', '``'), '`'),
+      CONCAT(privilege_type, ' (', column_name, ')'), is_grantable)
+    FROM information_schema.column_privileges
+    WHERE CAST(grantee AS BINARY) = CAST(@g AS BINARY);
+  SELECT CONCAT_WS('\\t',
+      CONCAT(routine_type, ' `', REPLACE(db, '`', '``'), '`.`',
+        REPLACE(routine_name, '`', '``'), '`'),
+      CONCAT('USAGE,', UPPER(proc_priv)),
+      IF(FIND_IN_SET('Grant', proc_priv), 'YES', 'NO'))
+    FROM mysql.procs_priv
+    WHERE user = ${literal(name)} AND host = ${literal(host.toLower())};
+  SHOW GLOBAL VARIABLES LIKE 'partial_revokes';
+  SET @q = IF(EXISTS(SELECT 1 FROM mysql.user
+      WHERE user = ${literal(name)} AND host = ${literal(host.toLower())}),
+    ${literal("SHOW GRANTS FOR ${account(name, host)}")}, 'DO 0');
+  PREPARE q FROM @q;
+  EXECUTE q;
+  /*!80000 SHOW PRIVILEGES */;
+  """
+
+/* The probe's command: the client's output with the hashes left out, so
+   none is in what fettle reads.
+   */
+private grantsRead(text: string) -> Command = sh"""
+  client=$$(command -v mariadb || command -v mysql) || exit 127
+  out=$$("$$client" $clientOptions) || exit
+  printf '%s\\n' "$$out" |
+    sed -E "s/ (BY PASSWORD|USING|AS) '[^']*'//g"
+  """.stdin("$opening\n$text\n")
+
+/* The user's privileges on one scope: the names, whether SHOW GRANTS says
+   they are every one, and whether any, and all, may be granted on.
+   */
+private data Held(
+  privileges: [string] = [],
+  every: bool = false,
+  someGrantable: bool = false,
+  allGrantable: bool = false,
+)
+
+// One line of the probe's privileges: its scope, privilege and YES or NO.
+private data Row(scope: string, privilege: string, grantable: bool)
+
+private rows(lines: [string]) -> [Row] =
+  lines.filter(l -> l.matches(re"^[^\t]+\t[^\t]+\t(YES|NO)$"))
+    .map(l -> l.split("\t"))
+    .map(w -> Row(word(w, 0), word(w, 1), word(w, 2) == "YES"))
+
+private word(words: [string], i: int) -> string = words.get(i).orElse("")
+
+/* The privileges a row names: one, or, for a routine, several with commas
+   between them; none for USAGE, which is no privilege, and GRANT, which
+   `grantable` says.
+   */
+private namedIn(r: Row) -> [string] =
+  if r.privilege.contains("(") then [r.privilege]
+  else r.privilege.split(",").filter(p -> p != "USAGE" && p != "GRANT")
+
+private heldOn(scope: string, all: [Row], lines: [string]) -> Held = heldIn(
+  all.filter(r -> r.scope == scope),
+  lines.filter(l -> l.startsWith("GRANT ALL PRIVILEGES ON $scope TO ")).length()
+    > 0,
+)
+
+private heldIn(here: [Row], every: bool) -> Held = Held(
+  privileges = here.map(r -> namedIn(r)).flatten(),
+  every = every,
+  someGrantable = here.filter(r -> r.grantable).length() > 0,
+  allGrantable = here.length() > 0
+    && here.filter(r -> !r.grantable).length() == 0,
+)
+
+/* Every privilege MySQL has, from the lines of SHOW PRIVILEGES; none from
+   a MariaDB, which is not asked.
+   */
+private known(lines: [string]) -> [string] =
+  lines.filter(l -> l.matches(re"^[^\t]+\t[^\t]+\t"))
+    .filter(l -> !l.matches(re"\t(YES|NO)$"))
+    .map(l -> word(l.split("\t"), 0).toUpper())
+    .filter(p -> !["PROXY", "USAGE", "GRANT OPTION"].contains(p))
+
+/* A scope of `privileges` (`app.*`, `app.orders`, `*.*`, `PROCEDURE
+   app.report`) as SQL names it. In a database's name `_` is a wildcard to
+   GRANT, so it is escaped to mean itself, and `%` is left to be one; with
+   MySQL's `partial_revokes` on neither is, and nothing is escaped.
+   */
+private val onWhat = re"^(PROCEDURE |FUNCTION |)(.+)\.([^.]+)$"
+
+private scopeOf(key: string, partial: bool) -> string = match key.groups(onWhat)
+  Some((sort, db, name)) ->
+    if db == "*" && name == "*" && sort == ""
+      "*.*"
+    else if db == "*" || sort != "" && name == "*"
+      fail "grants are on *.*, a database.*, or a table, not `$key`"
+    else if name == "*"
+      "${quoted(if partial then db else escaped(db))}.*"
+    else
+      "$sort${quoted(db)}.${quoted(name)}"
+  none -> fail "grants are on *.*, a database.*, or a table, not `$key`"
+
+private escaped(database: string) -> string =
+  database.replace("\\_", "_").replace("_", "\\_")
+
+/* The names MariaDB reports where another is declared: it has renamed
+   privileges, and takes the names MySQL gives them.
+   */
+private val mariadbNames = {
+  "DELETE VERSIONING ROWS": "DELETE HISTORY",
+  "REPLICA MONITOR": "SLAVE MONITOR",
+  "REPLICATION CLIENT": "BINLOG MONITOR",
+}
+
+// The privilege and the columns of `SELECT (a, b)`.
+private columns(privilege: string) -> (string, string)? =
+  privilege.trim().groups(re"^(\w+) *\((.+)\)$")
+
+/* A declared privilege as the probe names it: in capitals, and one for
+   each column (`SELECT (a, b)` is `SELECT (a)` and `SELECT (b)`).
+   */
+private named(p: string, mariadb: bool) -> [string] = match columns(p)
+  Some((verb, names)) ->
+    names.split(",").map(c -> "${verb.toUpper()} (${c.trim()})")
+  none -> plain(p.trim().toUpper(), mariadb)
+
+private plain(name: string, mariadb: bool) -> [string] = match name
+  "USAGE" -> []
+  "ALL PRIVILEGES" -> ["ALL"]
+  "" -> fail "a privilege has no name"
+  _ -> [if mariadb then mariadbNames.get(name).orElse(name) else name]
+
+// A privilege in SQL, its column quoted.
+private inSql(privilege: string) -> string = match columns(privilege)
+  Some((verb, column)) -> "$verb (${quoted(column)})"
+  none -> if privilege == "ALL" then "ALL PRIVILEGES" else privilege
+
+/* What is to change on a scope: the privileges declared on it, those of
+   them the user lacks, and those the user has beyond them, `GRANT OPTION`
+   (the right to grant them on) among them as SQL has it.
+   */
+private data Change(
+  scope: string,
+  wanted: [string],
+  missing: [string],
+  extra: [string],
+)
+
+private val grantOption = "GRANT OPTION"
+
+private changeOf(scope: string, wanted: [string], h: Held) -> Change =
+  if wanted.contains("ALL")
+    Change(
+      scope,
+      wanted,
+      missing = (if h.every then [] else ["ALL"]) + optionMissing(wanted, h),
+      extra = optionExtra(wanted, h),
+    )
+  else
+    Change(
+      scope,
+      wanted,
+      missing = wanted.filter(
+        p -> p != grantOption && !h.privileges.contains(p),
+      )
+        + optionMissing(wanted, h),
+      extra = beyond(wanted, h) + optionExtra(wanted, h),
+    )
+
+private beyond(wanted: [string], h: Held) -> [string] =
+  if h.every && wanted.length() == 0 then ["ALL"]
+  else h.privileges.filter(p -> !wanted.contains(p))
+
+private optionMissing(wanted: [string], h: Held) -> [string] =
+  if wanted.contains(grantOption) && !h.allGrantable then [grantOption] else []
+
+private optionExtra(wanted: [string], h: Held) -> [string] =
+  if h.someGrantable && !wanted.contains(grantOption) then [grantOption] else []
+
+/* The statements of a change. A GRANT names all that is declared on the
+   scope, as `WITH GRANT OPTION` is of the privileges it is written with;
+   it comes before the REVOKE, so the user never lacks what it keeps.
+   */
+private statements(c: Change, who: string) -> string = grant(c, who)
+  + revoke(c.extra.filter(p -> p != grantOption), c.scope, who)
+  + revoke(c.extra.filter(p -> p == grantOption), c.scope, who)
+
+private grant(c: Change, who: string) -> string =
+  if c.missing.length() == 0
+    ""
+  else
+    "GRANT ${privilegeList(c.wanted)} ON ${c.scope} TO $who"
+      + withOption(c.wanted.contains(grantOption))
+
+private withOption(wanted: bool) -> string =
+  if wanted then " WITH GRANT OPTION;\n" else ";\n"
+
+private privilegeList(wanted: [string]) -> string =
+  orUsage(wanted.filter(p -> p != grantOption))
+
+private orUsage(names: [string]) -> string =
+  if names.length() == 0 then "USAGE"
+  else names.map(p -> inSql(p)).mkString(", ")
+
+private revoke(extra: [string], scope: string, who: string) -> string =
+  if extra.length() == 0 then ""
+  else "REVOKE ${orUsage(extra)} ON $scope FROM $who;\n"
+
+// A change as the plan shows it: `+` what is granted, `-` what is revoked.
+private shown(c: Change) -> string = "${c.scope.replace("`", "")}: "
+  + (c.missing.map(p -> "+$p") + c.extra.map(p -> "-$p")).mkString(" ")
+
+/* The privileges of the user `name` connecting from `host`: on each scope
+   of `privileges` exactly the ones listed, and none on any other. What is
+   missing is granted and what is over is revoked, and the plan names
+   both; with `present = false` all are revoked. Roles granted to the user
+   are not touched, nor what they give it.
+   */
+kind mysqlGrants(
+  user: string,
+  key host: string = "localhost",
+  privileges: {string: [string]} = {},
+)
+  needs = service "mysql", service "mariadb", service "mysqld"
+  probe = grantsRead(grantsProbe(user, host))
+  val lines = answered(probe.exit, probe.stdout, probe.stderr).split("\n")
+  val all = rows(lines)
+  val every = known(lines)
+  val mariadb = every.length() == 0
+  val partial = lines.contains("partial_revokes\tON")
+  val restricted = lines.filter(l -> l.startsWith("REVOKE "))
+  val wanted = privileges.entries()
+    .map(
+      (key, names) -> (
+        scopeOf(key, partial),
+        names.map(p -> named(p, mariadb)).flatten().unique(),
+      ),
+    )
+    .toMap()
+  val scopes = (all.map(r -> r.scope) + wanted.keys()).unique()
+  val found = scopes.map(s -> (s, heldOn(s, all, lines))).toMap()
+  /* MySQL's SHOW GRANTS never says ALL of `*.*`: it is there when every
+     privilege the server has is.
+     */
+  val global = found.get("*.*").orElse(Held())
+  val held = found.merge(
+    {
+      "*.*": global with {
+        every = global.every
+          || !mariadb
+            && every.filter(p -> !global.privileges.contains(p)).length() == 0,
+      },
+    },
+  )
+  val changes = held.entries()
+    .map((scope, h) -> changeOf(scope, wanted.get(scope).orElse([]), h))
+    .filter(c -> c.missing.length() + c.extra.length() > 0)
+  val who = account(user, host)
+  ok =
+    if restricted.length() > 0
+      fail "it has partial revokes, which fettle does not keep"
+    else
+      changes.length() == 0
+  exists = all.filter(r -> r.grantable || namedIn(r).length() > 0).length() > 0
+  apply = sql(changes.map(c -> statements(c, who)).mkString(""))
+  remove = sql(
+    held.entries()
+      .map((scope, h) -> statements(changeOf(scope, [], h), who))
+      .mkString(""),
+  )
+  show = changes.map(c -> shown(c)).mkString("; ")

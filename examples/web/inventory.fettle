@@ -1,0 +1,29 @@
+import mysql.{mysql, mysqlDatabase, mysqlGrants, mysqlUser}
+
+/* The app's database: the server, open to the app servers on 10.0.0.0/8,
+   and the database, the user and the privileges the app uses.
+   */
+role appDatabase(password: secret)
+  mysql(
+    settings = {
+      "bind-address": "0.0.0.0",
+      "innodb_buffer_pool_size": "256M",
+      "slow_query_log": "ON",
+      "long_query_time": "0.5",
+    },
+  )
+
+  mysqlDatabase "app"
+
+  mysqlUser "app"
+    host = "10.%"
+    password = password
+
+  mysqlGrants "app"
+    host = "10.%"
+    privileges = { "app.*": ["ALL"] }
+
+group db
+  host web1 at "203.0.113.10"
+
+apply db as h -> appDatabase(secret.vault("secrets.vault", "appDbPassword"))

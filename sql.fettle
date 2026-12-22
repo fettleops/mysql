@@ -1,0 +1,73 @@
+/* How the package reaches the server: SQL on the standard input of the
+   server's own command-line client, run as root through the local socket,
+   where the server knows root by its operating system account.
+   */
+
+/* The client's options. `--user` and `--protocol` win over a
+   /root/.my.cnf that names another account; its other settings (a socket
+   somewhere else) are read.
+   */
+private val clientOptions = [
+  "--user=root",
+  "--host=localhost",
+  "--protocol=socket",
+  "--batch",
+  "--raw",
+  "--skip-column-names",
+  "--default-character-set=utf8mb4",
+]
+
+/* What each session starts with. The SQL mode is one whose strings the
+   quoting below is right for, and in which MariaDB's GRANT makes no
+   account (MySQL's never does); `/*M! … */` is read by MariaDB alone, and
+   `/*!80000 … */`, in the statements further on, by MySQL alone.
+
+   The rest keeps what the session runs out of the server's general and
+   slow query logs, whatever they are set to record.
+   */
+private val opening = """
+  SET SESSION sql_mode = '' /*M! 'NO_AUTO_CREATE_USER' */;
+  SET SESSION sql_log_off = 1, long_query_time = 31536000,
+    min_examined_row_limit = 4294967295, group_concat_max_len = 1000000;
+  """
+
+// The SQL `text`, run by the client.
+private sql(text: string) -> Command = sh"""
+  client=$$(command -v mariadb || command -v mysql) || exit 127
+  exec "$$client" $clientOptions
+  """.stdin("$opening\n$text\n")
+
+/* The SQL `text`, run by the client with the password as its variable
+   `@p`. The password comes on standard input, and goes to the client on
+   its own, written as hexadecimal digits by the shell itself, so it is in
+   no process's arguments and cannot end the string it is in.
+   */
+private sqlWith(password: secret, text: string) -> Command = sh"""
+  client=$$(command -v mariadb || command -v mysql) || exit 127
+  hex=$$(od -An -v -tx1 | tr -d ' \\n')
+  [ -n "$$hex" ] || { echo "the password is empty" >&2; exit 1; }
+  {
+    printf '%s\\n' $opening
+    printf "SET @p = X'%s';\\n" "$$hex"
+    printf '%s\\n' $text
+  } | "$$client" $clientOptions
+  """.stdin(password)
+
+// Text as an SQL string.
+private literal(s: string) -> string =
+  "'${s.replace("\\", "\\\\").replace("'", "''")}'"
+
+// Text as an SQL name.
+private quoted(name: string) -> string = "`${name.replace("`", "``")}`"
+
+// An account as SQL names it, `'app'@'10.0.0.%'`.
+private account(name: string, host: string) -> string =
+  "${literal(name)}@${literal(host.toLower())}"
+
+/* What a probe printed, unless the server did not answer it, where the
+   resource stops with what the client said: planning it as missing would
+   make again what is there.
+   */
+private answered(exit: int, out: string, err: string) -> string =
+  if exit == 0 then out.trim()
+  else fail "the server did not answer: ${err.trim()}"

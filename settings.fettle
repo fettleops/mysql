@@ -1,0 +1,162 @@
+/* Which settings the server reads only when it starts, and the settings as
+   an option file and as SET GLOBAL statements.
+   */
+
+/* The settings a MySQL 8.0 or 8.4, or a MariaDB 10.5, 10.11 or 11.8, reads
+   only when it starts: each is read-only in at least one of them, or an
+   option with no variable. A change to one restarts the server.
+   */
+private val startupSettings = """
+  allow_suspicious_udfs aria_block_size
+  aria_force_start_after_recovery_failures aria_log_dir_path
+  aria_pagecache_buffer_size aria_pagecache_file_hash_size
+  auto_generate_certs back_log basedir bind_address binlog_do_db
+  binlog_gtid_simple_recovery binlog_ignore_db
+  binlog_optimize_thread_scheduling
+  binlog_rotate_encryption_master_key_at_startup binlog_row_event_max_size
+  caching_sha2_password_auto_generate_rsa_keys
+  caching_sha2_password_digest_rounds caching_sha2_password_private_key_path
+  caching_sha2_password_public_key_path character_set_client_handshake
+  character_sets_dir chroot core_file create_admin_listener_thread
+  datadir date_format datetime_format default_authentication_plugin
+  default_time_zone des_key_file disabled_storage_engines
+  disconnect_on_expired_password encrypt_binlog encrypt_tmp_files
+  extra_port federated ft_max_word_len ft_min_word_len
+  ft_query_expansion_limit ft_stopword_file host_cache_size
+  ignore_builtin_innodb ignore_db_dirs init_file init_rpl_role
+  innodb_adaptive_hash_index_parts innodb_api_disable_rowlock
+  innodb_api_enable_binlog innodb_api_enable_mdl innodb_autoinc_lock_mode
+  innodb_buffer_pool_chunk_size innodb_buffer_pool_filename
+  innodb_buffer_pool_instances innodb_buffer_pool_load_at_startup
+  innodb_buffer_pool_size_max innodb_data_file_path innodb_data_home_dir
+  innodb_dedicated_server innodb_directories innodb_doublewrite
+  innodb_doublewrite_batch_size innodb_doublewrite_dir
+  innodb_doublewrite_files innodb_doublewrite_pages innodb_encrypt_log
+  innodb_encrypt_temporary_tables innodb_flush_method
+  innodb_force_load_corrupted innodb_force_recovery innodb_ft_cache_size
+  innodb_ft_max_token_size innodb_ft_min_token_size
+  innodb_ft_sort_pll_degree innodb_ft_total_cache_size
+  innodb_linux_aio innodb_lock_schedule_algorithm innodb_log_buffer_size
+  innodb_log_file_mmap innodb_log_file_size innodb_log_files_in_group
+  innodb_log_group_home_dir innodb_log_write_ahead_size
+  innodb_numa_interleave innodb_open_files innodb_page_cleaners
+  innodb_page_size innodb_purge_threads innodb_read_io_threads
+  innodb_read_only innodb_rollback_on_timeout innodb_sort_buffer_size
+  innodb_status_file innodb_sync_array_size innodb_temp_data_file_path
+  innodb_temp_tablespaces_dir innodb_undo_directory innodb_undo_tablespaces
+  innodb_use_atomic_writes innodb_use_native_aio
+  innodb_validate_tablespace_paths innodb_write_io_threads large_pages
+  lc_messages_dir log_basename log_bin log_bin_index log_error
+  log_isam log_replica_updates log_short_format log_slave_updates log_tc
+  log_tc_size lower_case_table_names master_info_file master_retry_count
+  max_digest_length memlock metadata_locks_cache_size
+  metadata_locks_hash_instances myisam_block_size myisam_mmap_size
+  myisam_recover_options mysql_native_password mysqlx ngram_token_size old
+  old_style_user_limits open_files_limit
+  persist_sensitive_variables_in_plaintext persisted_globals_load pid_file
+  plugin_dir plugin_maturity port port_open_timeout relay_log
+  relay_log_index relay_log_info_file relay_log_recovery
+  relay_log_space_limit report_host report_password report_port report_user
+  safe_user_create secure_file_priv secure_timestamp server_uid
+  sha256_password_auto_generate_rsa_keys sha256_password_private_key_path
+  sha256_password_public_key_path show_replica_auth_info
+  show_slave_auth_info slave_load_tmpdir slave_skip_errors
+  slave_transaction_retry_errors replica_load_tmpdir replica_skip_errors
+  socket ssl super_large_pages symbolic_links sysdate_is_now
+  table_open_cache_instances tc_heuristic_recover temp_pool thread_handling
+  thread_pool_groups thread_stack time_format
+  tls_certificates_enforced_validation tmpdir transaction_isolation
+  transaction_read_only unix_socket user validate_user_plugins
+  """.replace("\n", " ").split(" ").filter(w -> w != "")
+
+/* The beginnings of names that are startup settings whatever follows:
+   options that only an option file takes (`skip-…`, `loose-…`,
+   `plugin-load-add`), and the TLS files, which both servers read again
+   only when told to or when they start.
+   */
+private val startupPrefixes = [
+  "admin_",
+  "disable_",
+  "early_plugin_",
+  "enable_",
+  "loose_",
+  "mysqlx_bind_",
+  "mysqlx_port",
+  "mysqlx_socket",
+  "mysqlx_ssl_",
+  "performance_schema",
+  "plugin_load",
+  "replicate_",
+  "skip_",
+  "ssl_",
+  "tls_",
+  "wsrep_",
+]
+
+// A setting's name as its variable is called: `bind-address` too.
+private variable(name: string) -> string = name.toLower().replace("-", "_")
+
+// Whether the server reads the setting only when it starts.
+private atStartup(name: string) -> bool =
+  startupSettings.contains(variable(name))
+    || startupPrefixes.filter(p -> variable(name).startsWith(p)).length() > 0
+
+/* A value as an option file quotes it: in double quotes, a backslash and a
+   double quote escaped, which keeps a `#` or a space in it.
+   */
+private optionValue(value: string) -> string =
+  "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
+// The settings `names` as lines of an option file.
+private optionLines(
+  settings: {string: string},
+  names: [string],
+) -> string =
+  names.map(n -> optionLine(n, settings.get(n).orElse(""))).mkString("")
+
+private optionLine(name: string, value: string) -> string =
+  "${variable(name)} = ${optionValue(value)}\n"
+
+/* The drop-in file of the settings `names`. `socket` is written for the
+   clients of the host as well, which connect through it.
+   */
+private optionFile(settings: {string: string}, names: [string]) -> string =
+  "# Written by fettle: the server's settings.\n[mysqld]\n"
+    + optionLines(settings, names)
+    + clientLines(settings, names.filter(n -> variable(n) == "socket"))
+
+private clientLines(
+  settings: {string: string},
+  names: [string],
+) -> string =
+  if names.length() == 0 then ""
+  else "\n[client]\n" + optionLines(settings, names)
+
+/* A value as SET GLOBAL takes it: a number bare, a size (`64M`) in bytes,
+   `true` and `false` as 1 and 0, and anything else a string.
+   */
+private globalValue(value: string) -> string =
+  if value.matches(re"^-?\d+(\.\d+)?$")
+    value
+  else if value.toLower() == "true"
+    "1"
+  else if value.toLower() == "false"
+    "0"
+  else
+    match value.groups(re"^(\d+)([KMGTkmgt])$")
+      Some((size, letter)) -> "$size * ${unit(letter.toUpper())}"
+      none -> literal(value)
+
+// The bytes of a size's unit.
+private unit(letter: string) -> int = match letter
+  "K" -> 1024
+  "M" -> 1048576
+  "G" -> 1073741824
+  _ -> 1099511627776
+
+// The statements that set the settings `names` in the running server.
+private setGlobals(settings: {string: string}, names: [string]) -> string =
+  names.map(n -> setGlobal(n, settings.get(n).orElse(""))).mkString("")
+
+private setGlobal(name: string, value: string) -> string =
+  "SET GLOBAL ${variable(name)} = ${globalValue(value)};\n"

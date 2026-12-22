@@ -1,0 +1,255 @@
+/* The server's own objects as resource kinds: a user, a database, and (in
+   grants.fettle) a user's privileges. Each talks to the server as root
+   through the local socket, and needs the server's service, whichever
+   name it has: where the plan starts it, the resource waits for that.
+   */
+
+/* What the user's probe prints: its authentication plugin, whether the
+   password is the declared one (`1`), `ANY` when it must use TLS, and its
+   connections at once; nothing when there is no such user.
+
+   The password is compared inside the server, which holds it only as a
+   hash: `mysql_native_password` keeps an unsalted SHA-1 of a SHA-1, and
+   `caching_sha2_password` the SHA-256 crypt of it, 5000 rounds over the
+   salt the hash begins with, which is made again here for the declared
+   password. Only the answer leaves the server.
+
+   A MariaDB account with several ways in (`unix_socket OR …`) is
+   `several`, which is never what is declared.
+   */
+private userProbe(name: string, host: string) -> string = """
+  SET @plugin = NULL, @auth = '', @ok = 0;
+  SELECT plugin, CAST(authentication_string AS BINARY),
+      ssl_type, max_user_connections
+    INTO @plugin, @auth, @tls, @limit
+    FROM mysql.user
+    WHERE user = ${literal(name)} AND host = ${literal(host.toLower())};
+  /*M! SET @plugin = IF(EXISTS(
+    SELECT 1 FROM mysql.global_priv
+    WHERE user = ${literal(name)} AND host = ${literal(host.toLower())}
+      AND JSON_EXISTS(priv, '$$.auth_or')), 'several', @plugin) */;
+  """
+
+private val comparePassword = """
+  SET @ok = @plugin = 'mysql_native_password' AND @auth =
+    CAST(CONCAT('*', UPPER(SHA1(UNHEX(SHA1(@p))))) AS BINARY);
+  /*!80000 SET SESSION cte_max_recursion_depth = 1000000 */;
+  /*!80000 SET @n = LENGTH(@p), @s = SUBSTR(@auth, 8, 20),
+    @r = IF(@plugin = 'caching_sha2_password',
+      CONV(SUBSTR(@auth, 4, 3), 16, 10) * 1000, 0) */;
+  /*!80000 SET @b = UNHEX(SHA2(CONCAT(@p, @s, @p), 256)) */;
+  /*!80000 WITH RECURSIVE bits AS (
+      SELECT @n AS k, 0 AS i
+      UNION ALL SELECT k >> 1, i + 1 FROM bits WHERE k > 1)
+    SELECT GROUP_CONCAT(IF(k & 1, HEX(@b), HEX(@p))
+      ORDER BY i SEPARATOR '') INTO @t FROM bits */;
+  /*!80000 SET @a = UNHEX(SHA2(CONCAT(@p, @s,
+    LEFT(REPEAT(@b, @n DIV 32 + 1), @n), UNHEX(@t)), 256)) */;
+  /*!80000 SET
+    @pp = LEFT(REPEAT(UNHEX(SHA2(REPEAT(@p, @n), 256)),
+      @n DIV 32 + 1), @n),
+    @ss = LEFT(UNHEX(SHA2(REPEAT(@s, 16 + ORD(LEFT(@a, 1))), 256)),
+      20) */;
+  /*!80000 WITH RECURSIVE rounds AS (
+      SELECT 0 AS i, CAST(@a AS BINARY(32)) AS c
+      UNION ALL
+      SELECT i + 1, CAST(UNHEX(SHA2(CONCAT(
+          IF(i & 1, @pp, c), IF(i % 3, @ss, ''),
+          IF(i % 7, @pp, ''), IF(i & 1, c, @pp)), 256)) AS BINARY(32))
+        FROM rounds WHERE i < @r)
+    SELECT CONCAT(c, X'00') INTO @c FROM rounds WHERE i = @r */;
+  /*!80000 SET @order = CONCAT('001020210111122202031323240414',
+      '152505061626270717182808091929323130'),
+    @digits = CONCAT('./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+      'abcdefghijklmnopqrstuvwxyz') */;
+  /*!80000 WITH RECURSIVE k AS (
+      SELECT 0 AS i UNION ALL SELECT i + 1 FROM k WHERE i < 10),
+    w AS (SELECT i,
+        (ORD(SUBSTR(@c, SUBSTR(@order, i * 6 + 1, 2) + 1, 1)) << 16)
+        | (ORD(SUBSTR(@c, SUBSTR(@order, i * 6 + 3, 2) + 1, 1)) << 8)
+        | ORD(SUBSTR(@c, SUBSTR(@order, i * 6 + 5, 2) + 1, 1)) AS v
+      FROM k)
+    SELECT GROUP_CONCAT(
+        SUBSTR(@digits, (v & 63) + 1, 1),
+        SUBSTR(@digits, (v >> 6 & 63) + 1, 1),
+        SUBSTR(@digits, (v >> 12 & 63) + 1, 1),
+        SUBSTR(@digits, (v >> 18 & 63) + 1, 1)
+        ORDER BY i SEPARATOR '')
+      INTO @hash FROM w */;
+  /*!80000 SET @ok = @ok OR @plugin = 'caching_sha2_password'
+    AND SUBSTR(@auth, 28) = CAST(LEFT(@hash, 43) AS BINARY) */;
+  """
+
+private val userAnswer = """
+  SELECT CONCAT_WS('|', @plugin, @ok, @tls, @limit)
+    WHERE @plugin IS NOT NULL;
+  """
+
+/* A user as its probe found it: the plugin that authenticates it, whether
+   its password is the declared one, whether it must use TLS, and its
+   connections at once.
+   */
+private data Account(plugin: string, same: bool, tls: string, limit: string)
+
+private val answerPattern = re"^(\w+)\|(\d)\|(\w*)\|(\d+)$"
+
+private accountOf(line: string) -> Account? = match line.groups(answerPattern)
+  Some((plugin, same, tls, limit)) -> Account(plugin, same == "1", tls, limit)
+  none -> none
+
+/* The end of a user's statement: its TLS and its limit, both always
+   written, so what is not declared is cleared.
+   */
+private userOptions(requireTls: bool, connectionLimit: int) -> string = [
+  "REQUIRE ${if requireTls then "SSL" else "NONE"}",
+  "WITH MAX_USER_CONNECTIONS $connectionLimit",
+].mkString(" ")
+
+/* The statement `head`, the password `@p` and `tail`, run. MySQL is given
+   the password and hashes it itself; its own logs hold the hash. MariaDB
+   is given the hash, since its binary log would hold the password.
+   */
+private withPassword(head: string, how: string, tail: string) -> string = """
+  SET @s = CONCAT(${literal(head)}, ' IDENTIFIED '
+    /*!80000 , ${literal(how)}, QUOTE(CONVERT(@p USING utf8mb4)) */
+    /*M! , 'VIA mysql_native_password USING ''*',
+      UPPER(SHA1(UNHEX(SHA1(@p)))), '''' */
+    , ' ', ${literal(tail)});
+  PREPARE s FROM @s;
+  EXECUTE s;
+  """
+
+private withSocket(head: string, tail: string) -> string = """
+  $head IDENTIFIED
+    /*!80000 WITH auth_socket */ /*M! VIA unix_socket */
+    $tail;
+  """
+
+/* A user of the server, `name` connecting from `host`, made if it is
+   missing, altered if it differs, and dropped with `present = false`.
+
+   It proves who it is by its `password`, or, with `socket = true`, by
+   being the operating system account of the same name on the local socket,
+   which takes no password. A user is declared with one of the two: MySQL
+   lets in anyone at all as a user with neither.
+   */
+kind mysqlUser(
+  name: string,
+  key host: string = "localhost",
+  password: secret? = none,
+  socket: bool = false,
+  requireTls: bool = false,
+  connectionLimit: int = 0,
+)
+  needs = service "mysql", service "mariadb", service "mysqld"
+  probe = match password
+    Some(pw) ->
+      sqlWith(pw, userProbe(name, host) + comparePassword + userAnswer)
+    none -> sql(userProbe(name, host) + userAnswer)
+  val found = accountOf(answered(probe.exit, probe.stdout, probe.stderr))
+  val byPassword = match password
+    Some(_) ->
+      if socket then fail "a user takes `password` or `socket`, not both"
+      else true
+    none ->
+      if socket then false
+      else fail "a user needs its `password`, or `socket = true`"
+  val sameWay = match found
+    Some(a) ->
+      if byPassword then a.same
+      else a.plugin == "auth_socket" || a.plugin == "unix_socket"
+    none -> false
+  val tls = if requireTls then "ANY" else ""
+  val sameTls = match found
+    Some(a) -> a.tls == tls
+    none -> false
+  val sameLimit = match found
+    Some(a) -> a.limit == connectionLimit.toString()
+    none -> false
+  ok = sameWay && sameTls && sameLimit
+  exists = found is Some(_)
+  val who = account(name, host)
+  val head = if found is Some(_) then "ALTER USER $who" else "CREATE USER $who"
+  val tail = userOptions(requireTls, connectionLimit)
+  /* MySQL keeps an account's plugin where it can hold a password, and uses
+     its default for a new account.
+     */
+  val how = match found
+    Some(a) ->
+      if a.plugin.matches("^(mysql_native|caching_sha2)_password$$") then "BY "
+      else "WITH caching_sha2_password BY "
+    none -> "BY "
+  apply =
+    if sameWay
+      sql("$head $tail;")
+    else
+      match password
+        Some(pw) -> sqlWith(pw, withPassword(head, how, tail))
+        none -> sql(withSocket(head, tail))
+  remove = sql("DROP USER $who;")
+  val way = if byPassword then "password" else "socket"
+  val newTls = if requireTls then "TLS required" else "TLS not required"
+  show = match found
+    none -> [
+      way,
+      if requireTls then "TLS required" else "",
+      if connectionLimit > 0 then "limit $connectionLimit" else "",
+    ].filter(w -> w != "")
+      .mkString(", ")
+    Some(a) -> [
+      if sameWay then "" else "set $way",
+      if sameTls then "" else newTls,
+      if sameLimit then "" else "limit ${a.limit} -> $connectionLimit",
+    ].filter(w -> w != "")
+      .mkString(", ")
+
+/* A character set or a collation by its present name: `utf8` is
+   `utf8mb3`, which a server reports by either name.
+   */
+private charsetName(s: string) -> string =
+  s.toLower().replaceAll(re"^utf8(_|$)", rest -> "utf8mb3$rest")
+
+/* A database, made if it is missing, its default character set and
+   collation changed if they differ, and dropped, with all it holds, with
+   `present = false`. The two are what a new table takes: tables already
+   in the database keep theirs.
+   */
+kind mysqlDatabase(
+  name: string,
+  characterSet: string = "utf8mb4",
+  collation: string? = none,
+)
+  needs = service "mysql", service "mariadb", service "mysqld"
+  probe = sql("""
+    SELECT CONCAT(default_character_set_name, '|', default_collation_name)
+      FROM information_schema.schemata
+      WHERE CAST(schema_name AS BINARY) = CAST(${literal(name)} AS BINARY);
+    """)
+  val found = answered(probe.exit, probe.stdout, probe.stderr).split("|")
+  val foundSet = found.get(0).orElse("")
+  val foundCollation = found.get(1).orElse("")
+  val sameSet = charsetName(foundSet) == charsetName(characterSet)
+  val sameCollation = match collation
+    Some(c) -> charsetName(foundCollation) == charsetName(c)
+    none -> true
+  exists = foundSet != ""
+  ok = foundSet != "" && sameSet && sameCollation
+  val collate = match collation
+    Some(c) -> " COLLATE ${literal(c)}"
+    none -> ""
+  val options = "CHARACTER SET ${literal(characterSet)}$collate"
+  apply =
+    if foundSet == "" then sql("CREATE DATABASE ${quoted(name)} $options;")
+    else sql("ALTER DATABASE ${quoted(name)} $options;")
+  remove = sql("DROP DATABASE ${quoted(name)};")
+  val newCollation = "collation $foundCollation -> ${collation.orElse("")}"
+  val wantedCollation = collation.orElse("the default collation")
+  show =
+    if foundSet == ""
+      "$characterSet, $wantedCollation"
+    else
+      [
+        if sameSet then "" else "character set $foundSet -> $characterSet",
+        if sameCollation then "" else newCollation,
+      ].filter(w -> w != "")
+        .mkString(", ")

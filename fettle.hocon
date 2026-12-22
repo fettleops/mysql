@@ -1,0 +1,6 @@
+package {
+  name = "mysql"
+  description = "MySQL and MariaDB: server, settings, users, databases, grants"
+  license = "ISC"
+  fettle = "0.0.8"
+}

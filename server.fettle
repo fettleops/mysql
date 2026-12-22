@@ -1,0 +1,144 @@
+/* The MySQL or MariaDB server of a host: the distribution's package, its
+   settings in drop-in files, and the service, restarted only when a
+   setting it reads at its start changes.
+   */
+
+// The two servers the role installs.
+data Server
+  MySQL
+  MariaDB
+
+/* Where a distribution keeps a server: its package, its service, and the
+   directory of its drop-in option files.
+   */
+private data Layout(package: string, service: string, options: path)
+
+/* The server a distribution is known by: Ubuntu's own is MySQL, and
+   Debian, Fedora and the RHEL family's is MariaDB.
+   */
+private distroServer() -> Server =
+  if host.distro is Ubuntu(_) then MySQL else MariaDB
+
+private layout(server: Server) -> Layout = match host.distro
+  Ubuntu(_) -> match server
+    MySQL -> Layout("mysql-server", "mysql", "/etc/mysql/mysql.conf.d")
+    MariaDB -> debianMariadb
+  Debian(_) -> match server
+    MySQL -> fail "Debian has no MySQL package, only MariaDB"
+    MariaDB -> debianMariadb
+  Fedora(_) | Rhel(_) -> match server
+    MySQL -> Layout("mysql-server", "mysqld", "/etc/my.cnf.d")
+    MariaDB -> Layout("mariadb-server", "mariadb", "/etc/my.cnf.d")
+  other -> fail "the role is for Debian, Ubuntu, Fedora and RHEL, not $other"
+
+private val debianMariadb = Layout(
+  "mariadb-server",
+  "mariadb",
+  "/etc/mysql/mariadb.conf.d",
+)
+
+/* A setting that is no longer declared, taken out of the drop-in file of
+   the settings that change without a restart. The running server keeps
+   the value it was given, and its default may be in another file, so only
+   a restart brings it back: this is what the restart follows.
+   */
+private kind mysqlUnset(file: path, settings: [string])
+  probe = sh"""
+    [ ! -e $file ] || grep -oE '^[a-z][a-z0-9_.]*' $file
+    """
+  val gone = probe.stdout.split("\n")
+    .filter(n -> n != "" && !settings.contains(n))
+  ok = gone.length() == 0
+  apply = sh"""
+    for name in $gone; do
+      grep -v "^$$name = " $file > $file.fettle-new
+      cat $file.fettle-new > $file
+      rm -f $file.fettle-new
+    done
+    """
+  show = gone.mkString(", ")
+
+/* The local root account of a MySQL that the RHEL family or Fedora
+   packages, which is made with no password at all, so any account of the
+   host is root in it: it is given to the operating system's root alone,
+   by the socket, as Debian's and Ubuntu's packages do.
+   */
+private kind mysqlRoot(name: string)
+  needs = service "mysqld"
+  probe = sql("""
+    SELECT plugin FROM mysql.user
+      WHERE user = ${literal(name)} AND host = 'localhost';
+    SELECT plugin_name FROM information_schema.plugins
+      WHERE plugin_name = 'auth_socket' AND plugin_status = 'ACTIVE';
+    """)
+  val found = answered(probe.exit, probe.stdout, probe.stderr).split("\n")
+  val loaded = found.contains("auth_socket")
+  ok = found.get(0).orElse("") == "auth_socket"
+  val load =
+    if loaded then ""
+    else "INSTALL PLUGIN auth_socket SONAME 'auth_socket.so';"
+  apply = sql("""
+    $load
+    ALTER USER ${account(name, "localhost")} IDENTIFIED WITH auth_socket;
+    """)
+  show = "authenticate by the socket"
+
+/* The server: `server`'s package, or the distribution's own server when
+   none is given; `settings` in drop-ins in its option files; and its
+   service running and enabled at boot.
+
+   A changed setting the server reads only at its start restarts it; any
+   other is set in the running server with SET GLOBAL. Each sort has its
+   own file, so the plan shows which will happen. Root is reached through
+   the local socket and has no password.
+   */
+role mysql(server: Server? = none, settings: {string: string} = {})
+  val chosen = server.orElse(distroServer())
+  val place = layout(chosen)
+  val other = match chosen
+    MySQL -> "mariadb-server"
+    MariaDB -> "mysql-server"
+  val replaces = host.hasPackage(other)
+  assert !replaces else "$other is installed, which the role does not replace"
+
+  val bad = settings.keys().filter(k -> !k.matches(re"^[A-Za-z][\w.-]*$"))
+  assert bad.length() == 0 else "not a setting's name: ${bad.mkString(", ")}"
+
+  package place.package
+
+  val atRestart = settings.keys().filter(k -> atStartup(k))
+  val live = settings.keys().filter(k -> !atStartup(k))
+  val liveFile = pathJoin(place.options, "zz-fettle.cnf")
+
+  val unset = mysqlUnset liveFile
+    settings = live.map(n -> variable(n))
+
+  val changed = file liveFile
+    content = optionFile(settings, live)
+    owner = "root"
+    group = "root"
+    mode = 0o644
+    present = live.length() > 0
+
+  val restarted = file pathJoin(place.options, "zz-fettle-restart.cnf")
+    content = optionFile(settings, atRestart)
+    owner = "root"
+    group = "root"
+    mode = 0o644
+    present = atRestart.length() > 0
+
+  /* The service comes after the files, so a server stopped by a setting it
+     refused starts again once the setting is put right.
+     */
+  service place.service
+    running = true
+    enabled = true
+    on restarted, unset -> restart
+
+  if live.length() > 0
+    command "set the changed settings in the running server"
+      run = sql(setGlobals(settings, live))
+      on changed -> run
+
+  if chosen == MySQL && (host.distro is Fedora(_) || host.distro is Rhel(_))
+    mysqlRoot "root"
